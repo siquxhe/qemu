@@ -43,6 +43,7 @@
 #include "qemu/bswap.h"
 #include "trace.h"
 #include "qom/object.h"
+#include "sm501_cl_core.h"
 
 #define MMIO_BASE_OFFSET 0x3e00000
 #define MMIO_SIZE 0x200000
@@ -551,6 +552,9 @@ typedef struct SM501State {
     uint32_t twoD_destination_base;
     uint32_t twoD_alpha;
     uint32_t twoD_wrap;
+
+    /* Command List interpreter state (see sm501_cl_core.h) */
+    Sm501ClCore cl;
 } SM501State;
 
 static uint32_t get_local_mem_size_index(uint32_t size)
@@ -986,6 +990,9 @@ static void sm501_2d_operation(SM501State *s)
     }
 }
 
+/* Defined after sm501_system_config_write(); starts a synchronous CL run. */
+static void sm501_cl_mmio_write_control(SM501State *s, uint32_t value);
+
 static uint64_t sm501_system_config_read(void *opaque, hwaddr addr,
                                          unsigned size)
 {
@@ -1014,8 +1021,18 @@ static uint64_t sm501_system_config_read(void *opaque, hwaddr addr,
     case SM501_ARBTRTN_CONTROL:
         ret = s->arbitration_control;
         break;
+    case SM501_CL_REG_CONTROL:
+        ret = sm501_cl_read_control(&s->cl);
+        break;
+    case SM501_CL_REG_CONDITION:
+        ret = s->cl.cond;
+        break;
+    case SM501_CL_REG_RETURN_ADDR:
+        ret = s->cl.ret_addr;
+        break;
     case SM501_COMMAND_LIST_STATUS:
-        ret = 0x00180002; /* FIFOs are empty, everything idle */
+        /* 0x24: core masks reserved bits; baseline = FIFOs idle */
+        ret = sm501_cl_read_status(&s->cl, 0x00180002u);
         break;
     case SM501_IRQ_MASK:
         ret = s->irq_mask;
@@ -1075,6 +1092,18 @@ static void sm501_system_config_write(void *opaque, hwaddr addr,
     case SM501_ARBTRTN_CONTROL:
         s->arbitration_control = value & 0x37777777;
         break;
+    case SM501_CL_REG_CONTROL:
+        /* 0x18 Address/Control: update PC and start a synchronous run */
+        sm501_cl_mmio_write_control(s, (uint32_t)value);
+        break;
+    case SM501_CL_REG_CONDITION:
+        /* 0x1C software-defined condition register (also updated by CL) */
+        s->cl.cond = (uint32_t)value;
+        break;
+    case SM501_CL_REG_RETURN_ADDR:
+    case SM501_COMMAND_LIST_STATUS:
+        /* 0x20 return address and 0x24 status are read-only */
+        break;
     case SM501_IRQ_MASK:
         s->irq_mask = value & 0xFFDF3F5F;
         break;
@@ -1102,6 +1131,106 @@ static void sm501_system_config_write(void *opaque, hwaddr addr,
                       "register write. addr=%" HWADDR_PRIx
                       ", val=%" PRIx64 "\n", addr, value);
     }
+}
+
+/*
+ * Command List interpreter port (sm501_cl_core.h).
+ *
+ * First integration: the CL fetches commands and reads/writes data only in
+ * local VRAM, matching sm501_2d_operation() which rejects system-memory bases
+ * (BIT(27)); no PCI DMA path is modelled yet.
+ */
+static uint32_t sm501_cl_port_read_mem(void *opaque, uint32_t addr)
+{
+    SM501State *s = opaque;
+
+    if (addr > get_local_mem_size(s) - 4u) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "sm501: CL read outside local memory at 0x%x\n", addr);
+        s->cl.running = false;
+        s->cl.error_code = 0xFFFEu; /* out-of-bounds memory access */
+        s->cl.last_result = SM501_CL_RUN_ERROR;
+        return 0;
+    }
+    return ldl_le_p(s->local_mem + addr);
+}
+
+static void sm501_cl_port_write_mem(void *opaque, uint32_t addr, uint32_t val)
+{
+    SM501State *s = opaque;
+
+    if (addr > get_local_mem_size(s) - 4u) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "sm501: CL write outside local memory at 0x%x\n", addr);
+        s->cl.running = false;
+        s->cl.error_code = 0xFFFEu;
+        s->cl.last_result = SM501_CL_RUN_ERROR;
+        return;
+    }
+    stl_le_p(s->local_mem + addr, val);
+    memory_region_set_dirty(&s->local_mem_region, addr, 4);
+}
+
+static uint32_t sm501_cl_port_read_reg(void *opaque, uint32_t addr)
+{
+    SM501State *s = opaque;
+
+    switch (addr) {
+    case SM501_CL_REG_CONTROL:
+        return sm501_cl_read_control(&s->cl);
+    case SM501_CL_REG_CONDITION:
+        return s->cl.cond;
+    case SM501_CL_REG_RETURN_ADDR:
+        return s->cl.ret_addr;
+    default:
+        return sm501_system_config_read(s, addr, 4);
+    }
+}
+
+static void sm501_cl_port_write_reg(void *opaque, uint32_t addr, uint32_t val)
+{
+    SM501State *s = opaque;
+
+    /*
+     * CL-owned registers are handled inside the core (0x1C condition is
+     * updated by the LOAD_REG step). Do not re-enter the MMIO write path
+     * here: writing 0x18 from inside a running list would recursively start
+     * the interpreter.
+     */
+    if (addr >= SM501_CL_REG_CONTROL && addr <= SM501_CL_REG_STATUS) {
+        return;
+    }
+    if (addr < 0x6c) {
+        sm501_system_config_write(s, addr, val, 4);
+    } else {
+        qemu_log_mask(LOG_UNIMP,
+                      "sm501: CL LOAD_REG 0x%x not routed "
+                      "(only system config 0x00-0x6b)\n", addr);
+    }
+}
+
+static uint32_t sm501_cl_port_hw_status(void *opaque)
+{
+    /*
+     * First version reports the same idle baseline as the legacy hard-coded
+     * 0x24 read (2M/CF/2F set, FIFOs empty). A real 2D/CSC FIFO model can
+     * drive these status bits later.
+     */
+    return 0x00180002u;
+}
+
+static void sm501_cl_mmio_write_control(SM501State *s, uint32_t value)
+{
+    Sm501ClPort port = {
+        .read_mem = sm501_cl_port_read_mem,
+        .write_mem = sm501_cl_port_write_mem,
+        .read_reg = sm501_cl_port_read_reg,
+        .write_reg = sm501_cl_port_write_reg,
+        .hw_status = sm501_cl_port_hw_status,
+        .opaque = s,
+    };
+
+    sm501_cl_write_control(&s->cl, value, &port);
 }
 
 static const MemoryRegionOps sm501_system_config_ops = {
@@ -1934,6 +2063,8 @@ static void sm501_reset(SM501State *s)
     s->twoD_destination_base = 0;
     s->twoD_alpha = 0;
     s->twoD_wrap = 0;
+
+    sm501_cl_init(&s->cl);
 }
 
 static void sm501_init(SM501State *s, DeviceState *dev,
@@ -1983,6 +2114,8 @@ static void sm501_init(SM501State *s, DeviceState *dev,
 
     /* create qemu graphic console */
     s->con = qemu_graphic_console_create(dev, 0, &sm501_ops, s);
+
+    sm501_cl_init(&s->cl);
 }
 
 static const VMStateDescription vmstate_sm501_state = {
