@@ -1749,6 +1749,7 @@ F: hw/ppc/sam460ex.c
 F: hw/ppc/ppc440_uc.c
 F: hw/pci-host/ppc440_pcix.c
 F: hw/display/sm501*
+F: tests/qtest/sm501-cl-test.c
 F: hw/ide/sii3112.c
 F: hw/rtc/m41t80.c
 F: pc-bios/dtb/canyonlands.dt[sb]
