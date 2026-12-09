@@ -33,6 +33,7 @@
 #include "hw/char/serial-mm.h"
 #include "ui/console.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
 #include "migration/vmstate.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
@@ -122,6 +123,14 @@
 #define SM501_IRQ_STATUS                0x00002C
 #define SM501_IRQ_MASK                  0x000030
 #define SM501_DEBUG_CONTROL             0x000034
+
+/*
+ * Bit 0 is the Command Interpreter (CI) interrupt, shared by the raw
+ * status/clear register (0x28), the masked status register (0x2C) and the
+ * mask register (0x30).  FINISH with I=1 sets it; 0x30 bit 0 gates the
+ * output line (SM501 Databook B-1, Ch.2 Fig.2-4 and Ch.6 FINISH).
+ */
+#define SM501_IRQ_CI_BIT                (1u << 0)
 
 /* power management */
 #define SM501_POWERMODE_P2X_SRC         (1 << 29)
@@ -484,6 +493,8 @@ typedef struct SM501State {
     uint32_t dram_control;
     uint32_t arbitration_control;
     uint32_t irq_mask;
+    uint32_t raw_irq_status; /* 0x28 raw latch; write-1-to-clear */
+    qemu_irq irq;            /* unified INTx output (PCI or sysbus) */
     uint32_t misc_timing;
     uint32_t power_mode_control;
 
@@ -556,6 +567,20 @@ typedef struct SM501State {
     /* Command List interpreter state (see sm501_cl_core.h) */
     Sm501ClCore cl;
 } SM501State;
+
+/*
+ * Re-drive the single interrupt output from the latched raw status gated
+ * by the mask.  The same qemu_irq is allocated by the PCI realize (via
+ * pci_allocate_irq, driving INTA#) or by the sysbus realize (sysbus_init_irq).
+ */
+static void sm501_update_irq(SM501State *s)
+{
+    int level = (s->raw_irq_status & s->irq_mask) != 0;
+
+    if (s->irq != NULL) {
+        qemu_set_irq(s->irq, level);
+    }
+}
 
 static uint32_t get_local_mem_size_index(uint32_t size)
 {
@@ -1034,6 +1059,14 @@ static uint64_t sm501_system_config_read(void *opaque, hwaddr addr,
         /* 0x24: core masks reserved bits; baseline = FIFOs idle */
         ret = sm501_cl_read_status(&s->cl, 0x00180002u);
         break;
+    case SM501_RAW_IRQ_STATUS:
+        /* 0x28 read: raw latch; writing 1 to the same address clears it */
+        ret = s->raw_irq_status;
+        break;
+    case SM501_IRQ_STATUS:
+        /* 0x2C read: mask-gated status that drives the INTx output line */
+        ret = s->raw_irq_status & s->irq_mask;
+        break;
     case SM501_IRQ_MASK:
         ret = s->irq_mask;
         break;
@@ -1104,8 +1137,14 @@ static void sm501_system_config_write(void *opaque, hwaddr addr,
     case SM501_COMMAND_LIST_STATUS:
         /* 0x20 return address and 0x24 status are read-only */
         break;
+    case SM501_RAW_IRQ_CLEAR:
+        /* 0x28 write: write-1-to-clear; writing 0 has no effect */
+        s->raw_irq_status &= ~(uint32_t)value;
+        sm501_update_irq(s);
+        break;
     case SM501_IRQ_MASK:
         s->irq_mask = value & 0xFFDF3F5F;
+        sm501_update_irq(s);
         break;
     case SM501_MISC_TIMING:
         s->misc_timing = value & 0xF31F1FFF;
@@ -1231,6 +1270,16 @@ static void sm501_cl_mmio_write_control(SM501State *s, uint32_t value)
     };
 
     sm501_cl_write_control(&s->cl, value, &port);
+
+    /*
+     * FINISH with I=1 latches the Command Interpreter interrupt (CI, bit 0
+     * of 0x28/0x2C/0x30).  It stays latched until software writes 1 to
+     * 0x28; the core clears its own finish_irq on the next Start.
+     */
+    if ((value & SM501_CL_CTRL_START) && s->cl.finish_irq) {
+        s->raw_irq_status |= SM501_IRQ_CI_BIT;
+        sm501_update_irq(s);
+    }
 }
 
 static const MemoryRegionOps sm501_system_config_ops = {
@@ -2034,6 +2083,7 @@ static void sm501_reset(SM501State *s)
     s->dram_control = 0;
     s->arbitration_control = 0x05146732;
     s->irq_mask = 0;
+    s->raw_irq_status = 0;
     s->misc_timing = 0;
     s->power_mode_control = 0;
     s->i2c_byte_count = 0;
@@ -2065,6 +2115,9 @@ static void sm501_reset(SM501State *s)
     s->twoD_wrap = 0;
 
     sm501_cl_init(&s->cl);
+
+    /* De-assert the interrupt output after clearing the latched state. */
+    sm501_update_irq(s);
 }
 
 static void sm501_init(SM501State *s, DeviceState *dev,
@@ -2118,10 +2171,45 @@ static void sm501_init(SM501State *s, DeviceState *dev,
     sm501_cl_init(&s->cl);
 }
 
-static const VMStateDescription vmstate_sm501_state = {
-    .name = "sm501-state",
+/*
+ * Command List core state.  The enum result is stored as a 32-bit value
+ * (same size as the enum) through vmstate_info_uint32; the _type argument
+ * keeps the compile-time field type check satisfied.
+ */
+static const VMStateDescription vmstate_sm501_cl = {
+    .name = "sm501-cl",
     .version_id = 1,
     .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(pc, Sm501ClCore),
+        VMSTATE_UINT32(ret_addr, Sm501ClCore),
+        VMSTATE_UINT32(cond, Sm501ClCore),
+        VMSTATE_BOOL(running, Sm501ClCore),
+        VMSTATE_BOOL(finish_irq, Sm501ClCore),
+        VMSTATE_UINT32(steps, Sm501ClCore),
+        VMSTATE_UINT32(max_steps, Sm501ClCore),
+        VMSTATE_SINGLE(last_result, Sm501ClCore, 0,
+                       vmstate_info_uint32, Sm501ClResult),
+        VMSTATE_UINT32(error_pc, Sm501ClCore),
+        VMSTATE_UINT32(error_code, Sm501ClCore),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int sm501_post_load(void *opaque, int version_id)
+{
+    SM501State *s = opaque;
+
+    /* Re-drive the INTx line from the restored latched/masked state. */
+    sm501_update_irq(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_sm501_state = {
+    .name = "sm501-state",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .post_load = sm501_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(local_mem_size_index, SM501State),
         VMSTATE_UINT32(system_control, SM501State),
@@ -2191,6 +2279,9 @@ static const VMStateDescription vmstate_sm501_state = {
         VMSTATE_UINT8(i2c_status, SM501State),
         VMSTATE_UINT8(i2c_addr, SM501State),
         VMSTATE_UINT8_ARRAY(i2c_data, SM501State, 16),
+        /* New in v2: raw IRQ latch and Command List interpreter state */
+        VMSTATE_UINT32_V(raw_irq_status, SM501State, 2),
+        VMSTATE_STRUCT(cl, SM501State, 2, vmstate_sm501_cl, Sm501ClCore),
         VMSTATE_END_OF_LIST()
      }
 };
@@ -2222,6 +2313,7 @@ static void sm501_realize_sysbus(DeviceState *dev, Error **errp)
     }
     sysbus_init_mmio(sbd, &s->state.local_mem_region);
     sysbus_init_mmio(sbd, &s->state.mmio_region);
+    sysbus_init_irq(sbd, &s->state.irq);
 
     /* bridge to usb host emulation module */
     sysbus_realize_and_unref(SYS_BUS_DEVICE(&s->ohci), &error_fatal);
@@ -2322,6 +2414,10 @@ static void sm501_realize_pci(PCIDevice *dev, Error **errp)
                      &s->state.local_mem_region);
     pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_MEMORY,
                      &s->state.mmio_region);
+
+    /* The CI interrupt (and other SM501 sources) raise PCI INTA#. */
+    pci_config_set_interrupt_pin(dev->config, 1);
+    s->state.irq = pci_allocate_irq(dev);
 }
 
 static const Property sm501_pci_properties[] = {
